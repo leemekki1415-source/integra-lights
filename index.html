@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Integra Light Explorer</title>
-<meta name="claude:search" content="A small test tool that connects to a Bluetooth LED car light controller from the browser. Connect, send raw hex commands, and watch the replies in a log. Dark, simple utility layout.">
 <style>
   :root { --bg:#0e0f12; --card:#181a20; --line:#2a2d36; --txt:#e8e9ee; --dim:#8b90a0; --acc:#e5322d; --ok:#3ddc84; }
   * { box-sizing:border-box; }
@@ -66,9 +65,9 @@
 </div>
 
 <script>
-const SVC_A = 0xfff0;
+const SVC_A = '0000fff0-0000-1000-8000-00805f9b34fb';
 const SVC_B = '5833ff01-9b8b-5191-6142-22a4536ef123';
-const CH = { fff3: 0xfff3, fff4: 0xfff4, ff02: '5833ff02-9b8b-5191-6142-22a4536ef123', ff03: '5833ff03-9b8b-5191-6142-22a4536ef123' };
+const CH = { fff3: '0000fff3-0000-1000-8000-00805f9b34fb', fff4: '0000fff4-0000-1000-8000-00805f9b34fb', ff02: '5833ff02-9b8b-5191-6142-22a4536ef123', ff03: '5833ff03-9b8b-5191-6142-22a4536ef123' };
 let device, server, chars = {};
 
 const $ = id => document.getElementById(id);
@@ -85,6 +84,15 @@ function parseHex(s) {
   return new Uint8Array(clean.map(h => { const v = parseInt(h,16); if (isNaN(v)||v>255) throw new Error('Bad byte: '+h); return v; }));
 }
 
+function describeErr(e) {
+  if (e === undefined || e === null) return String(e);
+  if (typeof e === 'string') return e;
+  let out = (e.name ? e.name + ': ' : '') + (e.message || '');
+  if (!e.message) { try { out += ' ' + JSON.stringify(e, Object.getOwnPropertyNames(e)); } catch (_) { out += ' ' + String(e); } }
+  return out.trim() || String(e);
+}
+log('Browser: ' + navigator.userAgent);
+log('Web Bluetooth available: ' + !!navigator.bluetooth + ', secure context: ' + window.isSecureContext);
 if (!navigator.bluetooth) {
   log('This browser has no Web Bluetooth. Use Chrome or Edge on Windows.', 'err');
   $('connect').disabled = true;
@@ -92,10 +100,12 @@ if (!navigator.bluetooth) {
 
 $('connect').onclick = async () => {
   try {
+    log('Opening device picker... pick GQCL-AMB from the list');
     device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'GQCL' }],
+      acceptAllDevices: true,
       optionalServices: [SVC_A, SVC_B]
     });
+    log('Picked: ' + (device.name || '(no name)') + '  id=' + device.id);
     device.addEventListener('gattserverdisconnected', () => {
       $('status').textContent = 'Not connected'; $('status').className = '';
       $('send').disabled = true; $('disconnect').disabled = true; $('connect').disabled = false;
@@ -119,7 +129,7 @@ $('connect').onclick = async () => {
     }
     $('status').textContent = 'Connected: ' + device.name; $('status').className = 'on';
     $('send').disabled = false; $('disconnect').disabled = false; $('connect').disabled = true;
-  } catch (e) { log('Connect failed: ' + e.message, 'err'); }
+  } catch (e) { log('Connect failed: ' + describeErr(e), 'err'); }
 };
 
 $('disconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
