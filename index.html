@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integra Light Explorer</title>
+<meta name="claude:search" content="A small test tool that connects to a Bluetooth LED car light controller from the browser. Connect, send raw hex commands, and watch the replies in a log. Dark, simple utility layout.">
+<style>
+  :root { --bg:#0e0f12; --card:#181a20; --line:#2a2d36; --txt:#e8e9ee; --dim:#8b90a0; --acc:#e5322d; --ok:#3ddc84; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:15px/1.45 system-ui,Segoe UI,sans-serif; padding:20px; max-width:880px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  p.sub { color:var(--dim); margin:0 0 18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:14px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:0 0 10px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:9px 14px; font:inherit; cursor:pointer; }
+  button.ghost { background:#262a34; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  input, select { background:#0e0f12; color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:9px; font:inherit; }
+  input.hex { font-family:ui-monospace,Consolas,monospace; width:100%; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+  .grow { flex:1; min-width:220px; }
+  #status { font-weight:600; }
+  #status.on { color:var(--ok); }
+  #log { background:#0a0b0d; border:1px solid var(--line); border-radius:8px; height:300px; overflow:auto; padding:10px; font:12.5px/1.5 ui-monospace,Consolas,monospace; white-space:pre-wrap; }
+  .tx { color:#7fb2ff; } .rx { color:var(--ok); } .info { color:var(--dim); } .err { color:#ff7a7a; }
+  .presets button { font-size:12.5px; padding:6px 10px; }
+  .warn { color:#f0b429; font-size:13px; }
+</style>
+</head>
+<body>
+<h1>Integra Light Explorer</h1>
+<p class="sub">Talks to your GQCL-AMB controller over Bluetooth. Open in Chrome or Edge on Windows.</p>
+
+<div class="card">
+  <h2>Connection</h2>
+  <div class="row">
+    <button id="connect">Connect to light controller</button>
+    <button id="disconnect" class="ghost" disabled>Disconnect</button>
+    <span id="status">Not connected</span>
+  </div>
+  <div class="warn">Close the GuanQi Aics app on your phone first, or the controller will refuse the connection.</div>
+</div>
+
+<div class="card">
+  <h2>Send raw bytes</h2>
+  <div class="row">
+    <select id="target">
+      <option value="fff3">FFF3 (main write)</option>
+      <option value="ff02">5833FF02 (second service)</option>
+    </select>
+    <div class="grow"><input id="hex" class="hex" placeholder="hex bytes, e.g. 7e 07 05 03 ff 00 00 10 ef"></div>
+    <button id="send" disabled>Send</button>
+  </div>
+  <div class="row presets" id="presets"></div>
+  <div class="warn">Start with FFF3. Treat the second service (FF01/FF02) as hands-off until we know what it does, since it may be firmware or settings.</div>
+</div>
+
+<div class="card">
+  <h2>Log</h2>
+  <div id="log"></div>
+  <div class="row" style="margin-top:8px">
+    <button class="ghost" id="copy">Copy log</button>
+    <button class="ghost" id="clear">Clear</button>
+  </div>
+</div>
+
+<script>
+const SVC_A = 0xfff0;
+const SVC_B = '5833ff01-9b8b-5191-6142-22a4536ef123';
+const CH = { fff3: 0xfff3, fff4: 0xfff4, ff02: '5833ff02-9b8b-5191-6142-22a4536ef123', ff03: '5833ff03-9b8b-5191-6142-22a4536ef123' };
+let device, server, chars = {};
+
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+function log(msg, cls='info') {
+  const t = new Date().toLocaleTimeString([], {hour12:false}) + '.' + String(Date.now()%1000).padStart(3,'0');
+  const d = document.createElement('div'); d.className = cls; d.textContent = t + '  ' + msg;
+  logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight;
+}
+const hexOf = dv => [...new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)].map(b => b.toString(16).padStart(2,'0')).join(' ');
+function parseHex(s) {
+  const clean = s.replace(/0x/gi,'').replace(/[^0-9a-f]/gi,' ').trim().split(/\s+/).filter(Boolean);
+  if (!clean.length) throw new Error('No bytes entered');
+  return new Uint8Array(clean.map(h => { const v = parseInt(h,16); if (isNaN(v)||v>255) throw new Error('Bad byte: '+h); return v; }));
+}
+
+if (!navigator.bluetooth) {
+  log('This browser has no Web Bluetooth. Use Chrome or Edge on Windows.', 'err');
+  $('connect').disabled = true;
+}
+
+$('connect').onclick = async () => {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'GQCL' }],
+      optionalServices: [SVC_A, SVC_B]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      $('status').textContent = 'Not connected'; $('status').className = '';
+      $('send').disabled = true; $('disconnect').disabled = true; $('connect').disabled = false;
+      log('Disconnected', 'info');
+    });
+    log('Connecting to ' + device.name + ' ...');
+    server = await device.gatt.connect();
+    const a = await server.getPrimaryService(SVC_A);
+    chars.fff3 = await a.getCharacteristic(CH.fff3);
+    chars.fff4 = await a.getCharacteristic(CH.fff4);
+    try {
+      const b = await server.getPrimaryService(SVC_B);
+      chars.ff02 = await b.getCharacteristic(CH.ff02);
+      chars.ff03 = await b.getCharacteristic(CH.ff03);
+    } catch (e) { log('Second service not available: ' + e.message, 'err'); }
+    for (const k of ['fff4','ff03']) {
+      if (!chars[k]) continue;
+      await chars[k].startNotifications();
+      chars[k].addEventListener('characteristicvaluechanged', ev => log(k.toUpperCase() + ' <- ' + hexOf(ev.target.value), 'rx'));
+      log('Listening on ' + k.toUpperCase());
+    }
+    $('status').textContent = 'Connected: ' + device.name; $('status').className = 'on';
+    $('send').disabled = false; $('disconnect').disabled = false; $('connect').disabled = true;
+  } catch (e) { log('Connect failed: ' + e.message, 'err'); }
+};
+
+$('disconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+
+async function sendBytes(targetKey, bytes) {
+  const c = chars[targetKey];
+  if (!c) { log('Characteristic ' + targetKey + ' not available', 'err'); return; }
+  try {
+    if (c.properties.writeWithoutResponse) await c.writeValueWithoutResponse(bytes);
+    else await c.writeValue(bytes);
+    log(targetKey.toUpperCase() + ' -> ' + [...bytes].map(b => b.toString(16).padStart(2,'0')).join(' '), 'tx');
+  } catch (e) { log('Write failed: ' + e.message, 'err'); }
+}
+$('send').onclick = () => {
+  try { sendBytes($('target').value, parseHex($('hex').value)); }
+  catch (e) { log(e.message, 'err'); }
+};
+$('hex').addEventListener('keydown', e => { if (e.key === 'Enter') $('send').click(); });
+
+// Well-known frames from other cheap LED controllers. These are guesses to see
+// whether this controller reacts to anything familiar. Expect most to do nothing.
+const presets = [
+  ['Guess: ELK style red',   '7e 07 05 03 ff 00 00 10 ef'],
+  ['Guess: ELK style blue',  '7e 07 05 03 00 00 ff 10 ef'],
+  ['Guess: Magic style red', '56 ff 00 00 00 f0 aa'],
+  ['Guess: Magic style off', 'cc 24 33'],
+];
+presets.forEach(([label, hex]) => {
+  const b = document.createElement('button'); b.className = 'ghost'; b.textContent = label;
+  b.onclick = () => { $('hex').value = hex; $('target').value = 'fff3'; };
+  $('presets').appendChild(b);
+});
+
+$('clear').onclick = () => logEl.textContent = '';
+$('copy').onclick = () => navigator.clipboard.writeText(logEl.innerText).then(() => log('Log copied'));
+</script>
+</body>
+</html>
